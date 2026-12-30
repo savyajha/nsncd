@@ -51,7 +51,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use crossbeam_channel as channel;
@@ -75,6 +75,16 @@ use config::Config;
 use work_group::WorkGroup;
 
 const DEFAULT_SOCKET_PATH: &str = "/var/run/nscd/socket";
+
+// glibc writes its request as soon as it connects, so a client that stays
+// quiet longer than this is never going to send one.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(1);
+// glibc gives up after ~5s and does the lookup itself; writing longer is pointless.
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+// On SIGTERM, wait this long for in-flight requests. Past glibc's ~5s timeout
+// their clients have fallen back anyway, and a worker stuck in a slow NSS
+// backend can't be interrupted, so don't hold up stop/restart for it.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() -> Result<()> {
     ffi::disable_internal_nscd();
@@ -131,8 +141,13 @@ fn main() -> Result<()> {
         // something else happened that made a process exit, so try to exit
         // gracefully.
         slog::info!(logger, "shutting down");
-        for handle in handles {
-            let _ = handle.join();
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while !handles.iter().all(|h| h.is_finished()) {
+            if Instant::now() >= deadline {
+                slog::warn!(logger, "workers still busy, exiting anyway");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(())
     }
@@ -254,6 +269,9 @@ fn spawn_workers(
 
 fn handle_stream(log: &slog::Logger, config: &Config, mut stream: UnixStream) {
     debug!(log, "accepted connection"; "stream" => ?stream);
+    // Don't let an idle or stalled client tie up a worker (and block shutdown).
+    let _ = stream.set_read_timeout(Some(REQUEST_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT));
     let mut buf = [0; 4096];
     let size_read = match stream.read(&mut buf) {
         Ok(x) => x,
